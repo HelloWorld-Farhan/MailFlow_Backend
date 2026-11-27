@@ -1,6 +1,6 @@
 # MailFlow Backend (Cloudflare Workers + Supabase)
 
-Serverless, zero-sleep background email scheduler for **MailFlow**, built for exact-minute delivery, parallel multi-sender dispatch, multi-day PDF campaigns (up to 50/day per sender, 250/day global free-tier target), and real-time progress sync via Supabase Realtime.
+Serverless, zero-sleep background email scheduler for **MailFlow**, built for exact-minute delivery, parallel multi-sender dispatch, multi-day PDF campaigns (up to 50/day per sender, unlimited across senders), and real-time progress sync via Supabase Realtime.
 
 ---
 
@@ -8,7 +8,7 @@ Serverless, zero-sleep background email scheduler for **MailFlow**, built for ex
 
 1. **Supabase (PostgreSQL + Realtime)**
    - Stores `campaigns`, `email_jobs`, `daily_usage`, and AES-256-GCM encrypted `sender_tokens`.
-   - Uses atomic `claim_due_email_jobs` (`FOR UPDATE SKIP LOCKED`) so due emails never double-send and daily caps (`50/sender`, `250/global`) are enforced transactionally.
+   - Uses atomic `claim_due_email_jobs` (`FOR UPDATE SKIP LOCKED`) so due emails never double-send and per-sender daily caps (`50/sender`) are enforced transactionally.
    - Streams `campaigns`, `email_jobs`, and `daily_usage` changes in real time to Flutter.
 2. **Cloudflare Worker (`src/`)**
    - Runs a built-in **1-minute Cron Trigger** (`* * * * *`) with zero container sleep.
@@ -34,7 +34,6 @@ All URLs and credentials are injected at runtime via environment variables (`.de
 | `TOKEN_ENCRYPTION_KEY` | 32-byte Base64 AES-256-GCM key for encrypting refresh tokens |
 | `API_AUTH_SECRET` | Shared Bearer secret for authenticating app/admin API calls |
 | `MAX_DAILY_PER_SENDER` | Max emails per sender per day (default `50`) |
-| `MAX_DAILY_GLOBAL` | Max global emails per day across all senders (default `250`) |
 
 ---
 

@@ -10,7 +10,6 @@ export interface Env {
   TOKEN_ENCRYPTION_KEY: string;
   API_AUTH_SECRET: string;
   MAX_DAILY_PER_SENDER?: string;
-  MAX_DAILY_GLOBAL?: string;
 }
 
 export interface AppConfig {
@@ -24,7 +23,6 @@ export interface AppConfig {
   tokenEncryptionKey: string;
   apiAuthSecret: string;
   maxDailyPerSender: number;
-  maxDailyGlobal: number;
 }
 
 const REQUIRED_URL_KEYS: Array<keyof Env> = [
@@ -90,6 +88,5 @@ export function loadConfig(env: Env): AppConfig {
     tokenEncryptionKey: env.TOKEN_ENCRYPTION_KEY.trim(),
     apiAuthSecret: env.API_AUTH_SECRET.trim(),
     maxDailyPerSender: parsePositiveInt(env.MAX_DAILY_PER_SENDER, 50, 50),
-    maxDailyGlobal: parsePositiveInt(env.MAX_DAILY_GLOBAL, 250, 1000),
   };
 }

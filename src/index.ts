@@ -42,7 +42,6 @@ export async function dispatchDueEmails(
   const db = new SupabaseClient(cfg, fetchFn);
   const jobs = await db.rpc<ClaimedEmailJob[]>('claim_due_email_jobs', {
     p_max_per_sender: cfg.maxDailyPerSender,
-    p_max_global: cfg.maxDailyGlobal,
     p_batch_limit: 50,
   });
 
@@ -133,7 +132,6 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
         return jsonResponse({
           ok: true,
           maxDailyPerSender: cfg.maxDailyPerSender,
-          maxDailyGlobal: cfg.maxDailyGlobal,
         });
       }
 

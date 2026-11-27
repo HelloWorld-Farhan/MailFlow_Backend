@@ -20,7 +20,6 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     TOKEN_ENCRYPTION_KEY: keyB64,
     API_AUTH_SECRET: 'app-secret-123',
     MAX_DAILY_PER_SENDER: '50',
-    MAX_DAILY_GLOBAL: '250',
     ...overrides,
   };
 }
@@ -29,7 +28,6 @@ test('loadConfig requires all dynamic URLs and secrets without hardcoded fallbac
   const cfg = loadConfig(makeEnv());
   assert.equal(cfg.supabaseUrl, 'https://demo-project.supabase.co');
   assert.equal(cfg.maxDailyPerSender, 50);
-  assert.equal(cfg.maxDailyGlobal, 250);
 
   assert.throws(
     () => loadConfig(makeEnv({ SUPABASE_URL: '' })),

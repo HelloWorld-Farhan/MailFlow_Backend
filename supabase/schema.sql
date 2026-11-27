@@ -65,10 +65,10 @@ CREATE TABLE IF NOT EXISTS public.daily_usage (
   PRIMARY KEY (sender_email, usage_date)
 );
 
--- 5. Atomic due-job claimer enforcing per-sender (50) and global (250) daily caps
+-- 5. Atomic due-job claimer enforcing per-sender daily cap (default 50, unlimited global)
+DROP FUNCTION IF EXISTS public.claim_due_email_jobs(INT, INT, INT);
 CREATE OR REPLACE FUNCTION public.claim_due_email_jobs(
   p_max_per_sender INT DEFAULT 50,
-  p_max_global INT DEFAULT 250,
   p_batch_limit INT DEFAULT 50
 )
 RETURNS TABLE (
@@ -86,19 +86,7 @@ SET search_path = public
 AS $$
 DECLARE
   v_today DATE := (NOW() AT TIME ZONE 'UTC')::DATE;
-  v_global_used INT;
-  v_global_remaining INT;
 BEGIN
-  SELECT COALESCE(SUM(du.sent_count), 0)
-    INTO v_global_used
-    FROM public.daily_usage du
-   WHERE du.usage_date = v_today;
-
-  v_global_remaining := GREATEST(0, p_max_global - v_global_used);
-  IF v_global_remaining = 0 THEN
-    RETURN;
-  END IF;
-
   -- Recover orphaned 'sending' rows if a worker invocation died mid-flight
   UPDATE public.email_jobs
      SET status = 'pending', claimed_at = NULL
@@ -147,7 +135,7 @@ BEGIN
       FROM eligible e
      WHERE e.sender_used + e.sender_rn <= LEAST(p_max_per_sender, e.campaign_limit)
      ORDER BY e.sender_rn ASC, e.id ASC
-     LIMIT LEAST(p_batch_limit, v_global_remaining)
+     LIMIT p_batch_limit
   ),
   updated AS (
     UPDATE public.email_jobs j
