@@ -106,18 +106,8 @@ BEGIN
      AND claimed_at < NOW() - INTERVAL '5 minutes';
 
   RETURN QUERY
-  WITH eligible AS (
-    SELECT
-      j.id,
-      j.campaign_id,
-      j.sender_email,
-      j.recipient_email,
-      j.subject,
-      j.body,
-      t.encrypted_refresh_token,
-      c.daily_limit AS campaign_limit,
-      COALESCE(du.sent_count, 0) AS sender_used,
-      ROW_NUMBER() OVER (PARTITION BY j.sender_email ORDER BY j.send_at ASC, j.id ASC) AS sender_rn
+  WITH locked AS (
+    SELECT j.id
     FROM public.email_jobs j
     JOIN public.campaigns c ON c.id = j.campaign_id
     JOIN public.sender_tokens t ON t.sender_email = j.sender_email
@@ -130,7 +120,27 @@ BEGIN
       AND (c.queued_after IS NULL OR blocker.status IN ('Completed', 'Failed'))
       AND COALESCE(du.sent_count, 0) < LEAST(p_max_per_sender, c.daily_limit)
     ORDER BY j.send_at ASC
+    LIMIT 500
     FOR UPDATE OF j SKIP LOCKED
+  ),
+  eligible AS (
+    SELECT
+      j.id,
+      j.campaign_id,
+      j.sender_email,
+      j.recipient_email,
+      j.subject,
+      j.body,
+      t.encrypted_refresh_token,
+      c.daily_limit AS campaign_limit,
+      COALESCE(du.sent_count, 0) AS sender_used,
+      ROW_NUMBER() OVER (PARTITION BY j.sender_email ORDER BY j.send_at ASC, j.id ASC) AS sender_rn
+    FROM public.email_jobs j
+    JOIN locked l ON l.id = j.id
+    JOIN public.campaigns c ON c.id = j.campaign_id
+    JOIN public.sender_tokens t ON t.sender_email = j.sender_email
+    LEFT JOIN public.daily_usage du
+      ON du.sender_email = j.sender_email AND du.usage_date = v_today
   ),
   capped AS (
     SELECT e.*
