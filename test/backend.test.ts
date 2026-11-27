@@ -192,7 +192,7 @@ test('createHandler enforces bearer auth and dispatchDueEmails sends multiple se
 
 test('POST /campaigns/:id/resume recomputes future slots respecting delay and dailyLimit', async () => {
   const env = makeEnv();
-  const patchedJobs: Array<{ id: string; send_at: string; status: string }> = [];
+  const rpcCalls: Array<{ p_job_ids: string[]; p_send_ats: string[]; p_force_weekend: boolean }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -211,13 +211,14 @@ test('POST /campaigns/:id/resume recomputes future slots respecting delay and da
         { status: 200 },
       );
     }
-    if (url.includes('/rest/v1/email_jobs?id=eq.') && init?.method === 'PATCH') {
-      const id = url.split('id=eq.')[1];
-      const body = JSON.parse(String(init.body)) as { send_at: string; status: string };
-      patchedJobs.push({ id, ...body });
-      return new Response(null, { status: 204 });
-    }
-    if (url.includes('/rest/v1/campaigns?id=eq.') && init?.method === 'PATCH') {
+    if (url.endsWith('/rest/v1/rpc/resume_campaign_jobs') && init?.method === 'POST') {
+      rpcCalls.push(
+        JSON.parse(String(init.body)) as {
+          p_job_ids: string[];
+          p_send_ats: string[];
+          p_force_weekend: boolean;
+        },
+      );
       return new Response(null, { status: 204 });
     }
     return new Response('unexpected: ' + url, { status: 500 });
@@ -238,7 +239,8 @@ test('POST /campaigns/:id/resume recomputes future slots respecting delay and da
   assert.equal(res.status, 200);
   const json = (await res.json()) as { resumedJobs: number };
   assert.equal(json.resumedJobs, 2);
-  assert.equal(patchedJobs.length, 2);
-  const diffMin = (Date.parse(patchedJobs[1].send_at) - Date.parse(patchedJobs[0].send_at)) / 60_000;
+  assert.equal(rpcCalls.length, 1);
+  assert.deepEqual(rpcCalls[0].p_job_ids, ['j1', 'j2']);
+  const diffMin = (Date.parse(rpcCalls[0].p_send_ats[1]) - Date.parse(rpcCalls[0].p_send_ats[0])) / 60_000;
   assert.equal(Math.round(diffMin), 3);
 });

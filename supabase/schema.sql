@@ -232,6 +232,36 @@ BEGIN
 END;
 $$;
 
+-- 6b. Bulk resume helper (updates all paused job timestamps in 1 round-trip)
+CREATE OR REPLACE FUNCTION public.resume_campaign_jobs(
+  p_campaign_id UUID,
+  p_job_ids UUID[],
+  p_send_ats TIMESTAMPTZ[],
+  p_force_weekend BOOLEAN
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF array_length(p_job_ids, 1) IS NOT NULL THEN
+    UPDATE public.email_jobs j
+       SET status = 'pending',
+           send_at = u.send_at
+      FROM UNNEST(p_job_ids, p_send_ats) AS u(id, send_at)
+     WHERE j.id = u.id
+       AND j.campaign_id = p_campaign_id;
+  END IF;
+
+  UPDATE public.campaigns
+     SET status = 'Scheduled',
+         force_weekend = p_force_weekend,
+         updated_at = NOW()
+   WHERE id = p_campaign_id;
+END;
+$$;
+
 -- 7. Row Level Security (tokens hidden from anon/authenticated clients)
 ALTER TABLE public.sender_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.campaigns ENABLE ROW LEVEL SECURITY;

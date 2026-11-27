@@ -95,29 +95,35 @@ export async function dispatchDueEmails(
         return;
       }
 
-      for (const job of senderJobs) {
-        const result = await sendViaGmail(
-          cfg,
-          accessToken,
-          {
-            from: senderEmail,
-            to: job.recipient_email,
-            subject: job.subject,
-            htmlBody: job.body,
-          },
-          safeFetch,
+      // Send in concurrent chunks of 5 (fast for 0-delay bursts; 1 item when delay > 0)
+      for (let i = 0; i < senderJobs.length; i += 5) {
+        const chunk = senderJobs.slice(i, i + 5);
+        await Promise.all(
+          chunk.map(async (job) => {
+            const result = await sendViaGmail(
+              cfg,
+              accessToken,
+              {
+                from: senderEmail,
+                to: job.recipient_email,
+                subject: job.subject,
+                htmlBody: job.body,
+              },
+              safeFetch,
+            );
+
+            await db.rpc('record_email_job_result', {
+              p_job_id: job.job_id,
+              p_campaign_id: job.campaign_id,
+              p_sender_email: senderEmail,
+              p_success: result.ok,
+              p_error: result.error ?? null,
+            });
+
+            if (result.ok) sent++;
+            else failed++;
+          }),
         );
-
-        await db.rpc('record_email_job_result', {
-          p_job_id: job.job_id,
-          p_campaign_id: job.campaign_id,
-          p_sender_email: senderEmail,
-          p_success: result.ok,
-          p_error: result.error ?? null,
-        });
-
-        if (result.ok) sent++;
-        else failed++;
       }
     }),
   );
@@ -285,27 +291,22 @@ export function createHandler(fetchFn?: typeof fetch) {
             `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused&select=id,recipient_email&order=send_at.asc`,
           );
 
-          if (pausedJobs.length > 0) {
-            const slots = buildScheduleSlots({
-              recipients: pausedJobs.map((j) => j.recipient_email),
-              startAtIso: new Date().toISOString(),
-              dailyLimit: campaign.daily_limit,
-              delayMinutes: campaign.delay_minutes,
-              forceWeekend,
-              timezoneOffsetMinutes: body.timezoneOffsetMinutes ?? 0,
-            });
-            for (let i = 0; i < pausedJobs.length; i++) {
-              await db.patch('email_jobs', `id=eq.${encodeURIComponent(pausedJobs[i].id)}`, {
-                status: 'pending',
-                send_at: slots[i].sendAtIso,
-              });
-            }
-          }
+          const slots = pausedJobs.length > 0
+            ? buildScheduleSlots({
+                recipients: pausedJobs.map((j) => j.recipient_email),
+                startAtIso: new Date().toISOString(),
+                dailyLimit: campaign.daily_limit,
+                delayMinutes: campaign.delay_minutes,
+                forceWeekend,
+                timezoneOffsetMinutes: body.timezoneOffsetMinutes ?? 0,
+              })
+            : [];
 
-          await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
-            status: 'Scheduled',
-            force_weekend: forceWeekend,
-            updated_at: new Date().toISOString(),
+          await db.rpc('resume_campaign_jobs', {
+            p_campaign_id: id,
+            p_job_ids: pausedJobs.map((j) => j.id),
+            p_send_ats: slots.map((s) => s.sendAtIso),
+            p_force_weekend: forceWeekend,
           });
           return jsonResponse({ ok: true, id, status: 'Scheduled', resumedJobs: pausedJobs.length });
         }
