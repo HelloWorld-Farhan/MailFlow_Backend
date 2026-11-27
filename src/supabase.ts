@@ -15,9 +15,12 @@ export class SupabaseClient {
   private readonly cfg: AppConfig;
   private readonly fetchFn: typeof fetch;
 
-  constructor(cfg: AppConfig, fetchFn: typeof fetch = fetch) {
+  constructor(cfg: AppConfig, fetchFn?: typeof fetch) {
     this.cfg = cfg;
-    this.fetchFn = fetchFn;
+    // Wrap global fetch so Cloudflare Workers does not throw "Illegal invocation"
+    this.fetchFn = fetchFn
+      ? (input, init) => fetchFn(input, init)
+      : (input, init) => fetch(input, init);
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {

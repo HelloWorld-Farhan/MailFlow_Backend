@@ -28,9 +28,19 @@ CREATE TABLE IF NOT EXISTS public.campaigns (
   ),
   force_weekend BOOLEAN NOT NULL DEFAULT FALSE,
   queued_after UUID REFERENCES public.campaigns(id) ON DELETE SET NULL,
+  pdf_name TEXT,
+  scheduled_date TEXT,
+  scheduled_time TEXT,
+  merge_meta JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent column additions for existing deployments
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS pdf_name TEXT;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_date TEXT;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_time TEXT;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS merge_meta JSONB;
 
 -- 3. Individual recipient send jobs with pre-computed wall-clock send_at
 CREATE TABLE IF NOT EXISTS public.email_jobs (

@@ -17,9 +17,19 @@ interface CampaignPayload {
   forceWeekend?: boolean;
   queuedAfter?: string | null;
   timezoneOffsetMinutes?: number;
+  pdfName?: string | null;
+  scheduledDate?: string | null;
+  scheduledTime?: string | null;
+  mergeMeta?: Record<string, unknown> | null;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function wrapFetch(fetchFn?: typeof fetch): typeof fetch {
+  return fetchFn
+    ? (input, init) => fetchFn(input, init)
+    : (input, init) => fetch(input, init);
+}
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -37,12 +47,13 @@ function isAuthorized(request: Request, cfg: AppConfig): boolean {
 /** Processes due email jobs in parallel grouped by sender_email. */
 export async function dispatchDueEmails(
   cfg: AppConfig,
-  fetchFn: typeof fetch = fetch,
+  fetchFn?: typeof fetch,
 ): Promise<{ claimed: number; sent: number; failed: number }> {
-  const db = new SupabaseClient(cfg, fetchFn);
+  const safeFetch = wrapFetch(fetchFn);
+  const db = new SupabaseClient(cfg, safeFetch);
   const jobs = await db.rpc<ClaimedEmailJob[]>('claim_due_email_jobs', {
     p_max_per_sender: cfg.maxDailyPerSender,
-    p_batch_limit: 50,
+    p_batch_limit: 15,
   });
 
   if (!jobs || jobs.length === 0) {
@@ -68,7 +79,7 @@ export async function dispatchDueEmails(
           senderJobs[0].encrypted_refresh_token,
           cfg.tokenEncryptionKey,
         );
-        accessToken = await refreshAccessToken(cfg, refreshToken, fetchFn);
+        accessToken = await refreshAccessToken(cfg, refreshToken, safeFetch);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'OAuth refresh failed';
         for (const job of senderJobs) {
@@ -94,7 +105,7 @@ export async function dispatchDueEmails(
             subject: job.subject,
             htmlBody: job.body,
           },
-          fetchFn,
+          safeFetch,
         );
 
         await db.rpc('record_email_job_result', {
@@ -114,7 +125,8 @@ export async function dispatchDueEmails(
   return { claimed: jobs.length, sent, failed };
 }
 
-export function createHandler(fetchFn: typeof fetch = fetch) {
+export function createHandler(fetchFn?: typeof fetch) {
+  const safeFetch = wrapFetch(fetchFn);
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
@@ -146,9 +158,9 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
             return jsonResponse({ error: 'serverAuthCode is required' }, 400);
           }
 
-          const tokens = await exchangeAuthCode(cfg, body.serverAuthCode, fetchFn);
+          const tokens = await exchangeAuthCode(cfg, body.serverAuthCode, safeFetch);
           const encrypted = await encryptToken(tokens.refreshToken, cfg.tokenEncryptionKey);
-          const db = new SupabaseClient(cfg, fetchFn);
+          const db = new SupabaseClient(cfg, safeFetch);
           await db.upsert(
             'sender_tokens',
             {
@@ -193,7 +205,7 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
             timezoneOffsetMinutes: payload.timezoneOffsetMinutes ?? 0,
           });
 
-          const db = new SupabaseClient(cfg, fetchFn);
+          const db = new SupabaseClient(cfg, safeFetch);
           const campaign = await db.insertOne<{ id: string }>('campaigns', {
             schedule_name: payload.scheduleName?.trim() || null,
             sender_email: sender,
@@ -205,6 +217,10 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
             total_count: uniqueRecipients.length,
             force_weekend: payload.forceWeekend ?? false,
             queued_after: payload.queuedAfter ?? null,
+            pdf_name: payload.pdfName ?? null,
+            scheduled_date: payload.scheduledDate ?? null,
+            scheduled_time: payload.scheduledTime ?? null,
+            merge_meta: payload.mergeMeta ?? null,
           });
 
           await db.insertMany(
@@ -235,7 +251,7 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
         const pauseMatch = url.pathname.match(/^\/campaigns\/([^/]+)\/pause$/);
         if (request.method === 'POST' && pauseMatch) {
           const id = pauseMatch[1];
-          const db = new SupabaseClient(cfg, fetchFn);
+          const db = new SupabaseClient(cfg, safeFetch);
           await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
             status: 'Paused',
             updated_at: new Date().toISOString(),
@@ -249,9 +265,11 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
         const resumeMatch = url.pathname.match(/^\/campaigns\/([^/]+)\/resume$/);
         if (request.method === 'POST' && resumeMatch) {
           const id = resumeMatch[1];
-          const db = new SupabaseClient(cfg, fetchFn);
+          const body = (await request.json().catch(() => ({}))) as { forceWeekend?: boolean };
+          const db = new SupabaseClient(cfg, safeFetch);
           await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
             status: 'Scheduled',
+            ...(body.forceWeekend !== undefined ? { force_weekend: body.forceWeekend } : {}),
             updated_at: new Date().toISOString(),
           });
           await db.patch('email_jobs', `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused`, {
@@ -263,13 +281,13 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
         const deleteMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);
         if (request.method === 'DELETE' && deleteMatch) {
           const id = deleteMatch[1];
-          const db = new SupabaseClient(cfg, fetchFn);
+          const db = new SupabaseClient(cfg, safeFetch);
           await db.remove('campaigns', `id=eq.${encodeURIComponent(id)}`);
           return jsonResponse({ ok: true, id, deleted: true });
         }
 
         if (request.method === 'POST' && url.pathname === '/tick') {
-          const stats = await dispatchDueEmails(cfg, fetchFn);
+          const stats = await dispatchDueEmails(cfg, safeFetch);
           return jsonResponse({ ok: true, ...stats });
         }
 
@@ -284,7 +302,7 @@ export function createHandler(fetchFn: typeof fetch = fetch) {
 
     async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
       const cfg = loadConfig(env);
-      ctx.waitUntil(dispatchDueEmails(cfg, fetchFn));
+      ctx.waitUntil(dispatchDueEmails(cfg, safeFetch));
     },
   };
 }

@@ -91,6 +91,20 @@ test('buildScheduleSlots skips Saturday and Sunday when forceWeekend is false', 
   assert.equal(slots[1].sendAtIso, '2026-11-30T10:00:00.000Z');
 });
 
+test('buildScheduleSlots staggers zero-delay bursts into 15-email per-minute chunks', () => {
+  const twenty = Array.from({ length: 20 }, (_, i) => `b${i}@example.com`);
+  const slots = buildScheduleSlots({
+    recipients: twenty,
+    startAtIso: '2026-11-30T10:00:00.000Z',
+    dailyLimit: 50,
+    delayMinutes: 0,
+    forceWeekend: true,
+  });
+  assert.equal(slots[0].sendAtIso, '2026-11-30T10:00:00.000Z');
+  assert.equal(slots[14].sendAtIso, '2026-11-30T10:00:00.000Z');
+  assert.equal(slots[15].sendAtIso, '2026-11-30T10:01:00.000Z');
+});
+
 test('buildRawGmailMessage encodes RFC 2822 UTF-8 HTML payload as base64url', () => {
   const raw = buildRawGmailMessage({
     from: 'sender@gmail.com',

@@ -56,7 +56,8 @@ export function buildScheduleSlots(input: ScheduleSlotInput): ScheduledRecipient
       }
     }
 
-    const sendAtMs = dayStartMs + dayOffset * delayMinutes * 60_000;
+    const zeroDelayMinuteOffset = delayMinutes === 0 ? Math.floor(dayOffset / 15) : 0;
+    const sendAtMs = dayStartMs + (dayOffset * delayMinutes + zeroDelayMinuteOffset) * 60_000;
     jobs.push({
       recipientEmail: input.recipients[i].trim().toLowerCase(),
       sendAtIso: new Date(sendAtMs).toISOString(),
