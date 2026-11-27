@@ -1,0 +1,240 @@
+-- MailFlow Supabase Schema (No hardcoded URLs, keys, or secrets)
+-- Run this once in Supabase Dashboard -> SQL Editor
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. Encrypted Google OAuth refresh tokens (strictly service_role only)
+CREATE TABLE IF NOT EXISTS public.sender_tokens (
+  sender_email TEXT PRIMARY KEY,
+  encrypted_refresh_token TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. Scheduled campaigns
+CREATE TABLE IF NOT EXISTS public.campaigns (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  schedule_name TEXT,
+  sender_email TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('Single', 'Multiple', 'PDF', 'Merged')),
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  daily_limit INT NOT NULL DEFAULT 50 CHECK (daily_limit >= 1 AND daily_limit <= 50),
+  delay_minutes INT NOT NULL DEFAULT 2 CHECK (delay_minutes >= 0 AND delay_minutes <= 5),
+  total_count INT NOT NULL CHECK (total_count >= 1),
+  sent_count INT NOT NULL DEFAULT 0,
+  failed_count INT NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Scheduled' CHECK (
+    status IN ('Scheduled', 'Running', 'Paused', 'Completed', 'Failed')
+  ),
+  force_weekend BOOLEAN NOT NULL DEFAULT FALSE,
+  queued_after UUID REFERENCES public.campaigns(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. Individual recipient send jobs with pre-computed wall-clock send_at
+CREATE TABLE IF NOT EXISTS public.email_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  campaign_id UUID NOT NULL REFERENCES public.campaigns(id) ON DELETE CASCADE,
+  sender_email TEXT NOT NULL,
+  recipient_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  send_at TIMESTAMPTZ NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (
+    status IN ('pending', 'sending', 'sent', 'failed', 'paused')
+  ),
+  error_message TEXT,
+  claimed_at TIMESTAMPTZ,
+  sent_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_jobs_due
+  ON public.email_jobs (send_at)
+  WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS idx_email_jobs_campaign_status
+  ON public.email_jobs (campaign_id, status);
+
+-- 4. Per-sender daily quota counter
+CREATE TABLE IF NOT EXISTS public.daily_usage (
+  sender_email TEXT NOT NULL,
+  usage_date DATE NOT NULL,
+  sent_count INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (sender_email, usage_date)
+);
+
+-- 5. Atomic due-job claimer enforcing per-sender (50) and global (250) daily caps
+CREATE OR REPLACE FUNCTION public.claim_due_email_jobs(
+  p_max_per_sender INT DEFAULT 50,
+  p_max_global INT DEFAULT 250,
+  p_batch_limit INT DEFAULT 50
+)
+RETURNS TABLE (
+  job_id UUID,
+  campaign_id UUID,
+  sender_email TEXT,
+  recipient_email TEXT,
+  subject TEXT,
+  body TEXT,
+  encrypted_refresh_token TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_today DATE := (NOW() AT TIME ZONE 'UTC')::DATE;
+  v_global_used INT;
+  v_global_remaining INT;
+BEGIN
+  SELECT COALESCE(SUM(du.sent_count), 0)
+    INTO v_global_used
+    FROM public.daily_usage du
+   WHERE du.usage_date = v_today;
+
+  v_global_remaining := GREATEST(0, p_max_global - v_global_used);
+  IF v_global_remaining = 0 THEN
+    RETURN;
+  END IF;
+
+  -- Recover orphaned 'sending' rows if a worker invocation died mid-flight
+  UPDATE public.email_jobs
+     SET status = 'pending', claimed_at = NULL
+   WHERE status = 'sending'
+     AND claimed_at < NOW() - INTERVAL '5 minutes';
+
+  RETURN QUERY
+  WITH eligible AS (
+    SELECT
+      j.id,
+      j.campaign_id,
+      j.sender_email,
+      j.recipient_email,
+      j.subject,
+      j.body,
+      t.encrypted_refresh_token,
+      c.daily_limit AS campaign_limit,
+      COALESCE(du.sent_count, 0) AS sender_used,
+      ROW_NUMBER() OVER (PARTITION BY j.sender_email ORDER BY j.send_at ASC, j.id ASC) AS sender_rn
+    FROM public.email_jobs j
+    JOIN public.campaigns c ON c.id = j.campaign_id
+    JOIN public.sender_tokens t ON t.sender_email = j.sender_email
+    LEFT JOIN public.daily_usage du
+      ON du.sender_email = j.sender_email AND du.usage_date = v_today
+    LEFT JOIN public.campaigns blocker ON blocker.id = c.queued_after
+    WHERE j.status = 'pending'
+      AND j.send_at <= NOW()
+      AND c.status IN ('Scheduled', 'Running')
+      AND (c.queued_after IS NULL OR blocker.status IN ('Completed', 'Failed'))
+      AND COALESCE(du.sent_count, 0) < LEAST(p_max_per_sender, c.daily_limit)
+    ORDER BY j.send_at ASC
+    FOR UPDATE OF j SKIP LOCKED
+  ),
+  capped AS (
+    SELECT e.*
+      FROM eligible e
+     WHERE e.sender_used + e.sender_rn <= LEAST(p_max_per_sender, e.campaign_limit)
+     ORDER BY e.sender_rn ASC, e.id ASC
+     LIMIT LEAST(p_batch_limit, v_global_remaining)
+  ),
+  updated AS (
+    UPDATE public.email_jobs j
+       SET status = 'sending',
+           claimed_at = NOW()
+      FROM capped
+     WHERE j.id = capped.id
+    RETURNING
+      j.id AS job_id,
+      j.campaign_id,
+      j.sender_email,
+      j.recipient_email,
+      j.subject,
+      j.body,
+      capped.encrypted_refresh_token
+  )
+  SELECT * FROM updated;
+END;
+$$;
+
+-- 6. Atomic result recorder (updates job, daily_usage, and campaign counts/status)
+CREATE OR REPLACE FUNCTION public.record_email_job_result(
+  p_job_id UUID,
+  p_campaign_id UUID,
+  p_sender_email TEXT,
+  p_success BOOLEAN,
+  p_error TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_today DATE := (NOW() AT TIME ZONE 'UTC')::DATE;
+BEGIN
+  UPDATE public.email_jobs
+     SET status = CASE WHEN p_success THEN 'sent' ELSE 'failed' END,
+         error_message = CASE WHEN p_success THEN NULL ELSE LEFT(COALESCE(p_error, 'Send failed'), 500) END,
+         sent_at = CASE WHEN p_success THEN NOW() ELSE NULL END
+   WHERE id = p_job_id;
+
+  IF p_success THEN
+    INSERT INTO public.daily_usage (sender_email, usage_date, sent_count)
+    VALUES (p_sender_email, v_today, 1)
+    ON CONFLICT (sender_email, usage_date)
+    DO UPDATE SET sent_count = public.daily_usage.sent_count + 1;
+  END IF;
+
+  UPDATE public.campaigns c
+     SET sent_count = c.sent_count + CASE WHEN p_success THEN 1 ELSE 0 END,
+         failed_count = c.failed_count + CASE WHEN p_success THEN 0 ELSE 1 END,
+         status = CASE
+           WHEN (c.sent_count + c.failed_count + 1) >= c.total_count THEN 'Completed'
+           WHEN c.status = 'Paused' THEN 'Paused'
+           ELSE 'Running'
+         END,
+         updated_at = NOW()
+   WHERE c.id = p_campaign_id;
+END;
+$$;
+
+-- 7. Row Level Security (tokens hidden from anon/authenticated clients)
+ALTER TABLE public.sender_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.campaigns ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.email_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_usage ENABLE ROW LEVEL SECURITY;
+
+-- Allow read-only realtime visibility for authenticated/anon app clients on non-secret tables
+DROP POLICY IF EXISTS "campaigns_read" ON public.campaigns;
+CREATE POLICY "campaigns_read" ON public.campaigns FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "email_jobs_read" ON public.email_jobs;
+CREATE POLICY "email_jobs_read" ON public.email_jobs FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "daily_usage_read" ON public.daily_usage;
+CREATE POLICY "daily_usage_read" ON public.daily_usage FOR SELECT USING (true);
+
+-- 8. Enable Supabase Realtime publication for live Flutter UI updates
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'campaigns'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.campaigns;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'email_jobs'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.email_jobs;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'daily_usage'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.daily_usage;
+  END IF;
+END $$;

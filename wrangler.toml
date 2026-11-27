@@ -1,0 +1,10 @@
+name = "mailflow-backend"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+MAX_DAILY_PER_SENDER = "50"
+MAX_DAILY_GLOBAL = "250"

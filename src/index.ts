@@ -1,0 +1,294 @@
+import { loadConfig, type AppConfig, type Env } from './config.ts';
+import { decryptToken, encryptToken, timingSafeEqual } from './crypto.ts';
+import { exchangeAuthCode, refreshAccessToken, sendViaGmail } from './gmail.ts';
+import { buildScheduleSlots } from './scheduler.ts';
+import { SupabaseClient, type ClaimedEmailJob } from './supabase.ts';
+
+interface CampaignPayload {
+  scheduleName?: string;
+  senderEmail: string;
+  type: 'Single' | 'Multiple' | 'PDF' | 'Merged';
+  subject: string;
+  body: string;
+  recipients: string[];
+  startAtIso: string;
+  dailyLimit?: number;
+  delayMinutes?: number;
+  forceWeekend?: boolean;
+  queuedAfter?: string | null;
+  timezoneOffsetMinutes?: number;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function isAuthorized(request: Request, cfg: AppConfig): boolean {
+  const auth = request.headers.get('Authorization') ?? '';
+  if (!auth.startsWith('Bearer ')) return false;
+  return timingSafeEqual(auth.slice(7).trim(), cfg.apiAuthSecret);
+}
+
+/** Processes due email jobs in parallel grouped by sender_email. */
+export async function dispatchDueEmails(
+  cfg: AppConfig,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ claimed: number; sent: number; failed: number }> {
+  const db = new SupabaseClient(cfg, fetchFn);
+  const jobs = await db.rpc<ClaimedEmailJob[]>('claim_due_email_jobs', {
+    p_max_per_sender: cfg.maxDailyPerSender,
+    p_max_global: cfg.maxDailyGlobal,
+    p_batch_limit: 50,
+  });
+
+  if (!jobs || jobs.length === 0) {
+    return { claimed: 0, sent: 0, failed: 0 };
+  }
+
+  // Group by sender so distinct sender accounts send concurrently
+  const bySender = new Map<string, ClaimedEmailJob[]>();
+  for (const job of jobs) {
+    const list = bySender.get(job.sender_email) ?? [];
+    list.push(job);
+    bySender.set(job.sender_email, list);
+  }
+
+  let sent = 0;
+  let failed = 0;
+
+  await Promise.all(
+    Array.from(bySender.entries()).map(async ([senderEmail, senderJobs]) => {
+      let accessToken: string;
+      try {
+        const refreshToken = await decryptToken(
+          senderJobs[0].encrypted_refresh_token,
+          cfg.tokenEncryptionKey,
+        );
+        accessToken = await refreshAccessToken(cfg, refreshToken, fetchFn);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'OAuth refresh failed';
+        for (const job of senderJobs) {
+          await db.rpc('record_email_job_result', {
+            p_job_id: job.job_id,
+            p_campaign_id: job.campaign_id,
+            p_sender_email: senderEmail,
+            p_success: false,
+            p_error: msg,
+          });
+          failed++;
+        }
+        return;
+      }
+
+      for (const job of senderJobs) {
+        const result = await sendViaGmail(
+          cfg,
+          accessToken,
+          {
+            from: senderEmail,
+            to: job.recipient_email,
+            subject: job.subject,
+            htmlBody: job.body,
+          },
+          fetchFn,
+        );
+
+        await db.rpc('record_email_job_result', {
+          p_job_id: job.job_id,
+          p_campaign_id: job.campaign_id,
+          p_sender_email: senderEmail,
+          p_success: result.ok,
+          p_error: result.error ?? null,
+        });
+
+        if (result.ok) sent++;
+        else failed++;
+      }
+    }),
+  );
+
+  return { claimed: jobs.length, sent, failed };
+}
+
+export function createHandler(fetchFn: typeof fetch = fetch) {
+  return {
+    async fetch(request: Request, env: Env): Promise<Response> {
+      const url = new URL(request.url);
+      let cfg: AppConfig;
+      try {
+        cfg = loadConfig(env);
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Server misconfigured' },
+          500,
+        );
+      }
+
+      if (request.method === 'GET' && url.pathname === '/health') {
+        return jsonResponse({
+          ok: true,
+          maxDailyPerSender: cfg.maxDailyPerSender,
+          maxDailyGlobal: cfg.maxDailyGlobal,
+        });
+      }
+
+      if (!isAuthorized(request, cfg)) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+
+      try {
+        if (request.method === 'POST' && url.pathname === '/oauth/exchange') {
+          const body = (await request.json()) as { serverAuthCode?: string };
+          if (!body.serverAuthCode) {
+            return jsonResponse({ error: 'serverAuthCode is required' }, 400);
+          }
+
+          const tokens = await exchangeAuthCode(cfg, body.serverAuthCode, fetchFn);
+          const encrypted = await encryptToken(tokens.refreshToken, cfg.tokenEncryptionKey);
+          const db = new SupabaseClient(cfg, fetchFn);
+          await db.upsert(
+            'sender_tokens',
+            {
+              sender_email: tokens.email,
+              encrypted_refresh_token: encrypted,
+              updated_at: new Date().toISOString(),
+            },
+            'sender_email',
+          );
+
+          return jsonResponse({ ok: true, senderEmail: tokens.email });
+        }
+
+        if (request.method === 'POST' && url.pathname === '/campaigns') {
+          const payload = (await request.json()) as CampaignPayload;
+          const sender = (payload.senderEmail ?? '').trim().toLowerCase();
+          if (!EMAIL_RE.test(sender)) {
+            return jsonResponse({ error: 'Valid senderEmail is required' }, 400);
+          }
+          const uniqueRecipients = Array.from(
+            new Set(
+              (payload.recipients ?? [])
+                .map((r) => r.trim().toLowerCase())
+                .filter((r) => EMAIL_RE.test(r)),
+            ),
+          );
+          if (uniqueRecipients.length === 0) {
+            return jsonResponse({ error: 'At least one valid recipient is required' }, 400);
+          }
+          if (!payload.subject?.trim() || !payload.body?.trim()) {
+            return jsonResponse({ error: 'subject and body are required' }, 400);
+          }
+
+          const dailyLimit = Math.max(1, Math.min(cfg.maxDailyPerSender, payload.dailyLimit ?? 40));
+          const delayMinutes = Math.max(0, Math.min(5, payload.delayMinutes ?? 2));
+          const slots = buildScheduleSlots({
+            recipients: uniqueRecipients,
+            startAtIso: payload.startAtIso,
+            dailyLimit,
+            delayMinutes,
+            forceWeekend: payload.forceWeekend ?? false,
+            timezoneOffsetMinutes: payload.timezoneOffsetMinutes ?? 0,
+          });
+
+          const db = new SupabaseClient(cfg, fetchFn);
+          const campaign = await db.insertOne<{ id: string }>('campaigns', {
+            schedule_name: payload.scheduleName?.trim() || null,
+            sender_email: sender,
+            type: payload.type,
+            subject: payload.subject,
+            body: payload.body,
+            daily_limit: dailyLimit,
+            delay_minutes: delayMinutes,
+            total_count: uniqueRecipients.length,
+            force_weekend: payload.forceWeekend ?? false,
+            queued_after: payload.queuedAfter ?? null,
+          });
+
+          await db.insertMany(
+            'email_jobs',
+            slots.map((slot) => ({
+              campaign_id: campaign.id,
+              sender_email: sender,
+              recipient_email: slot.recipientEmail,
+              subject: payload.subject,
+              body: payload.body,
+              send_at: slot.sendAtIso,
+              status: 'pending',
+            })),
+          );
+
+          return jsonResponse(
+            {
+              ok: true,
+              campaignId: campaign.id,
+              totalCount: uniqueRecipients.length,
+              firstSendAt: slots[0].sendAtIso,
+              lastSendAt: slots[slots.length - 1].sendAtIso,
+            },
+            201,
+          );
+        }
+
+        const pauseMatch = url.pathname.match(/^\/campaigns\/([^/]+)\/pause$/);
+        if (request.method === 'POST' && pauseMatch) {
+          const id = pauseMatch[1];
+          const db = new SupabaseClient(cfg, fetchFn);
+          await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
+            status: 'Paused',
+            updated_at: new Date().toISOString(),
+          });
+          await db.patch('email_jobs', `campaign_id=eq.${encodeURIComponent(id)}&status=eq.pending`, {
+            status: 'paused',
+          });
+          return jsonResponse({ ok: true, id, status: 'Paused' });
+        }
+
+        const resumeMatch = url.pathname.match(/^\/campaigns\/([^/]+)\/resume$/);
+        if (request.method === 'POST' && resumeMatch) {
+          const id = resumeMatch[1];
+          const db = new SupabaseClient(cfg, fetchFn);
+          await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
+            status: 'Scheduled',
+            updated_at: new Date().toISOString(),
+          });
+          await db.patch('email_jobs', `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused`, {
+            status: 'pending',
+          });
+          return jsonResponse({ ok: true, id, status: 'Scheduled' });
+        }
+
+        const deleteMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);
+        if (request.method === 'DELETE' && deleteMatch) {
+          const id = deleteMatch[1];
+          const db = new SupabaseClient(cfg, fetchFn);
+          await db.remove('campaigns', `id=eq.${encodeURIComponent(id)}`);
+          return jsonResponse({ ok: true, id, deleted: true });
+        }
+
+        if (request.method === 'POST' && url.pathname === '/tick') {
+          const stats = await dispatchDueEmails(cfg, fetchFn);
+          return jsonResponse({ ok: true, ...stats });
+        }
+
+        return jsonResponse({ error: 'Not found' }, 404);
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Internal error' },
+          500,
+        );
+      }
+    },
+
+    async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+      const cfg = loadConfig(env);
+      ctx.waitUntil(dispatchDueEmails(cfg, fetchFn));
+    },
+  };
+}
+
+export default createHandler();

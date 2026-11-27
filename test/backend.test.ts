@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadConfig, type Env } from '../src/config.ts';
+import { decryptToken, encryptToken, timingSafeEqual } from '../src/crypto.ts';
+import { buildRawGmailMessage } from '../src/gmail.ts';
+import { buildScheduleSlots } from '../src/scheduler.ts';
+import { createHandler, dispatchDueEmails } from '../src/index.ts';
+
+function makeEnv(overrides: Partial<Env> = {}): Env {
+  const rawKey = new Uint8Array(32).fill(7);
+  const keyB64 = Buffer.from(rawKey).toString('base64');
+  return {
+    SUPABASE_URL: 'https://demo-project.supabase.co/',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+    GOOGLE_CLIENT_ID: 'client-id',
+    GOOGLE_CLIENT_SECRET: 'client-secret',
+    GOOGLE_TOKEN_URL: 'https://oauth2.test/token',
+    GOOGLE_USERINFO_URL: 'https://userinfo.test/me',
+    GMAIL_API_BASE_URL: 'https://gmail.test/gmail/v1',
+    TOKEN_ENCRYPTION_KEY: keyB64,
+    API_AUTH_SECRET: 'app-secret-123',
+    MAX_DAILY_PER_SENDER: '50',
+    MAX_DAILY_GLOBAL: '250',
+    ...overrides,
+  };
+}
+
+test('loadConfig requires all dynamic URLs and secrets without hardcoded fallbacks', () => {
+  const cfg = loadConfig(makeEnv());
+  assert.equal(cfg.supabaseUrl, 'https://demo-project.supabase.co');
+  assert.equal(cfg.maxDailyPerSender, 50);
+  assert.equal(cfg.maxDailyGlobal, 250);
+
+  assert.throws(
+    () => loadConfig(makeEnv({ SUPABASE_URL: '' })),
+    /Missing required environment variable: SUPABASE_URL/,
+  );
+  assert.throws(
+    () => loadConfig(makeEnv({ GMAIL_API_BASE_URL: 'not-a-url' })),
+    /Invalid URL in environment variable: GMAIL_API_BASE_URL/,
+  );
+});
+
+test('AES-GCM token encryption round-trip and timingSafeEqual', async () => {
+  const cfg = loadConfig(makeEnv());
+  const encrypted = await encryptToken('1//refresh-token-value', cfg.tokenEncryptionKey);
+  assert.ok(encrypted.includes(':'));
+  const decrypted = await decryptToken(encrypted, cfg.tokenEncryptionKey);
+  assert.equal(decrypted, '1//refresh-token-value');
+
+  assert.equal(timingSafeEqual('abc123', 'abc123'), true);
+  assert.equal(timingSafeEqual('abc123', 'abc124'), false);
+  assert.equal(timingSafeEqual('abc', 'abcd'), false);
+});
+
+test('buildScheduleSlots schedules 30 emails every 2 min within 58 min and 500 across 10 days', () => {
+  const thirty = Array.from({ length: 30 }, (_, i) => `user${i}@example.com`);
+  const slots30 = buildScheduleSlots({
+    recipients: thirty,
+    startAtIso: '2026-11-30T10:00:00.000Z',
+    dailyLimit: 50,
+    delayMinutes: 2,
+    forceWeekend: true,
+  });
+  assert.equal(slots30.length, 30);
+  assert.equal(slots30[0].sendAtIso, '2026-11-30T10:00:00.000Z');
+  assert.equal(slots30[29].sendAtIso, '2026-11-30T10:58:00.000Z');
+
+  // 500 recipients at 50/day spans 10 days when forceWeekend=true
+  const fiveHundred = Array.from({ length: 500 }, (_, i) => `u${i}@example.com`);
+  const slots500 = buildScheduleSlots({
+    recipients: fiveHundred,
+    startAtIso: '2026-11-30T10:00:00.000Z',
+    dailyLimit: 50,
+    delayMinutes: 2,
+    forceWeekend: true,
+  });
+  assert.equal(slots500.length, 500);
+  assert.equal(slots500[50].sendAtIso, '2026-12-01T10:00:00.000Z');
+  assert.equal(slots500[450].sendAtIso, '2026-12-09T10:00:00.000Z');
+});
+
+test('buildScheduleSlots skips Saturday and Sunday when forceWeekend is false', () => {
+  // 2026-11-27 is Friday; 2 recipients with dailyLimit=1 -> #2 moves to Monday 2026-11-30
+  const slots = buildScheduleSlots({
+    recipients: ['a@example.com', 'b@example.com'],
+    startAtIso: '2026-11-27T10:00:00.000Z',
+    dailyLimit: 1,
+    delayMinutes: 2,
+    forceWeekend: false,
+  });
+  assert.equal(slots[0].sendAtIso, '2026-11-27T10:00:00.000Z');
+  assert.equal(slots[1].sendAtIso, '2026-11-30T10:00:00.000Z');
+});
+
+test('buildRawGmailMessage encodes RFC 2822 UTF-8 HTML payload as base64url', () => {
+  const raw = buildRawGmailMessage({
+    from: 'sender@gmail.com',
+    to: 'rcpt@example.com',
+    subject: 'Hello MailFlow',
+    htmlBody: '<p>Test</p>',
+  });
+  assert.ok(!raw.includes('+'));
+  assert.ok(!raw.includes('/'));
+  assert.ok(!raw.endsWith('='));
+  const decoded = Buffer.from(raw, 'base64url').toString('utf8');
+  assert.match(decoded, /^From: sender@gmail\.com\r\nTo: rcpt@example\.com\r\n/);
+  assert.match(decoded, /\r\n\r\n<p>Test<\/p>$/);
+});
+
+test('createHandler enforces bearer auth and dispatchDueEmails sends multiple senders in parallel', async () => {
+  const env = makeEnv();
+  const cfg = loadConfig(env);
+  const encTokenA = await encryptToken('refresh-A', cfg.tokenEncryptionKey);
+  const encTokenB = await encryptToken('refresh-B', cfg.tokenEncryptionKey);
+
+  const recorded: Array<{ job_id: string; success: boolean }> = [];
+  const gmailRecipients: string[] = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/rest/v1/rpc/claim_due_email_jobs')) {
+      return new Response(
+        JSON.stringify([
+          {
+            job_id: 'job-1',
+            campaign_id: 'camp-1',
+            sender_email: 'a@gmail.com',
+            recipient_email: 'r1@example.com',
+            subject: 'Sub A',
+            body: '<p>A</p>',
+            encrypted_refresh_token: encTokenA,
+          },
+          {
+            job_id: 'job-2',
+            campaign_id: 'camp-2',
+            sender_email: 'b@gmail.com',
+            recipient_email: 'r2@example.com',
+            subject: 'Sub B',
+            body: '<p>B</p>',
+            encrypted_refresh_token: encTokenB,
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (url === cfg.googleTokenUrl) {
+      return new Response(JSON.stringify({ access_token: 'fresh-access' }), { status: 200 });
+    }
+    if (url === `${cfg.gmailApiBaseUrl}/users/me/messages/send`) {
+      const payload = JSON.parse(String(init?.body)) as { raw: string };
+      const rawText = Buffer.from(payload.raw, 'base64url').toString('utf8');
+      const toLine = rawText.split('\r\n').find((l) => l.startsWith('To: ')) ?? '';
+      gmailRecipients.push(toLine.replace('To: ', ''));
+      return new Response(JSON.stringify({ id: 'msg-1' }), { status: 200 });
+    }
+    if (url.endsWith('/rest/v1/rpc/record_email_job_result')) {
+      const body = JSON.parse(String(init?.body)) as { p_job_id: string; p_success: boolean };
+      recorded.push({ job_id: body.p_job_id, success: body.p_success });
+      return new Response(null, { status: 204 });
+    }
+    return new Response('unexpected url: ' + url, { status: 500 });
+  };
+
+  const handler = createHandler(mockFetch);
+  const healthRes = await handler.fetch(new Request('https://worker.test/health'), env);
+  assert.equal(healthRes.status, 200);
+
+  const unauthRes = await handler.fetch(
+    new Request('https://worker.test/tick', { method: 'POST' }),
+    env,
+  );
+  assert.equal(unauthRes.status, 401);
+
+  const stats = await dispatchDueEmails(cfg, mockFetch);
+  assert.deepEqual(stats, { claimed: 2, sent: 2, failed: 0 });
+  assert.deepEqual(gmailRecipients.sort(), ['r1@example.com', 'r2@example.com']);
+  assert.equal(recorded.length, 2);
+});

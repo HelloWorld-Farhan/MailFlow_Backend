@@ -1,0 +1,19 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+.wrangler/
+
+# Environment & secrets (NEVER commit)
+env/
+.env
+*.env
+.dev.vars
+.dev.vars.*
+
+# Block all markdown files EXCEPT README.md
+*.md
+!README.md
+
+# OS / Editor
+.DS_Store
+*.log
