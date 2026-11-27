@@ -180,6 +180,16 @@ BEGIN
       capped.encrypted_refresh_token
   )
   SELECT * FROM updated;
+
+  -- Mark any newly started Scheduled campaign as Running immediately so Realtime emits Sending
+  UPDATE public.campaigns c
+     SET status = 'Running',
+         updated_at = NOW()
+   WHERE c.status = 'Scheduled'
+     AND EXISTS (
+       SELECT 1 FROM public.email_jobs j
+        WHERE j.campaign_id = c.id AND j.status = 'sending'
+     );
 END;
 $$;
 
