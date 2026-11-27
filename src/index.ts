@@ -265,17 +265,49 @@ export function createHandler(fetchFn?: typeof fetch) {
         const resumeMatch = url.pathname.match(/^\/campaigns\/([^/]+)\/resume$/);
         if (request.method === 'POST' && resumeMatch) {
           const id = resumeMatch[1];
-          const body = (await request.json().catch(() => ({}))) as { forceWeekend?: boolean };
+          const body = (await request.json().catch(() => ({}))) as {
+            forceWeekend?: boolean;
+            timezoneOffsetMinutes?: number;
+          };
           const db = new SupabaseClient(cfg, safeFetch);
+          const [campaign] = await db.select<{
+            daily_limit: number;
+            delay_minutes: number;
+            force_weekend: boolean;
+          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=daily_limit,delay_minutes,force_weekend`);
+          if (!campaign) {
+            return jsonResponse({ error: 'Campaign not found' }, 404);
+          }
+
+          const forceWeekend = body.forceWeekend ?? campaign.force_weekend;
+          const pausedJobs = await db.select<{ id: string; recipient_email: string }>(
+            'email_jobs',
+            `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused&select=id,recipient_email&order=send_at.asc`,
+          );
+
+          if (pausedJobs.length > 0) {
+            const slots = buildScheduleSlots({
+              recipients: pausedJobs.map((j) => j.recipient_email),
+              startAtIso: new Date().toISOString(),
+              dailyLimit: campaign.daily_limit,
+              delayMinutes: campaign.delay_minutes,
+              forceWeekend,
+              timezoneOffsetMinutes: body.timezoneOffsetMinutes ?? 0,
+            });
+            for (let i = 0; i < pausedJobs.length; i++) {
+              await db.patch('email_jobs', `id=eq.${encodeURIComponent(pausedJobs[i].id)}`, {
+                status: 'pending',
+                send_at: slots[i].sendAtIso,
+              });
+            }
+          }
+
           await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
             status: 'Scheduled',
-            ...(body.forceWeekend !== undefined ? { force_weekend: body.forceWeekend } : {}),
+            force_weekend: forceWeekend,
             updated_at: new Date().toISOString(),
           });
-          await db.patch('email_jobs', `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused`, {
-            status: 'pending',
-          });
-          return jsonResponse({ ok: true, id, status: 'Scheduled' });
+          return jsonResponse({ ok: true, id, status: 'Scheduled', resumedJobs: pausedJobs.length });
         }
 
         const deleteMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);

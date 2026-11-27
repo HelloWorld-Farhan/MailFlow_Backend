@@ -189,3 +189,56 @@ test('createHandler enforces bearer auth and dispatchDueEmails sends multiple se
   assert.deepEqual(gmailRecipients.sort(), ['r1@example.com', 'r2@example.com']);
   assert.equal(recorded.length, 2);
 });
+
+test('POST /campaigns/:id/resume recomputes future slots respecting delay and dailyLimit', async () => {
+  const env = makeEnv();
+  const patchedJobs: Array<{ id: string; send_at: string; status: string }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/rest/v1/campaigns?') && (init?.method ?? 'GET') === 'GET') {
+      return new Response(
+        JSON.stringify([{ daily_limit: 30, delay_minutes: 3, force_weekend: true }]),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/rest/v1/email_jobs?') && (init?.method ?? 'GET') === 'GET') {
+      return new Response(
+        JSON.stringify([
+          { id: 'j1', recipient_email: 'a@example.com' },
+          { id: 'j2', recipient_email: 'b@example.com' },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/rest/v1/email_jobs?id=eq.') && init?.method === 'PATCH') {
+      const id = url.split('id=eq.')[1];
+      const body = JSON.parse(String(init.body)) as { send_at: string; status: string };
+      patchedJobs.push({ id, ...body });
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes('/rest/v1/campaigns?id=eq.') && init?.method === 'PATCH') {
+      return new Response(null, { status: 204 });
+    }
+    return new Response('unexpected: ' + url, { status: 500 });
+  };
+
+  const handler = createHandler(mockFetch);
+  const res = await handler.fetch(
+    new Request('https://worker.test/campaigns/camp-1/resume', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.API_AUTH_SECRET}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ forceWeekend: true }),
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  const json = (await res.json()) as { resumedJobs: number };
+  assert.equal(json.resumedJobs, 2);
+  assert.equal(patchedJobs.length, 2);
+  const diffMin = (Date.parse(patchedJobs[1].send_at) - Date.parse(patchedJobs[0].send_at)) / 60_000;
+  assert.equal(Math.round(diffMin), 3);
+});

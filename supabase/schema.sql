@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS public.campaigns (
   scheduled_date TEXT,
   scheduled_time TEXT,
   merge_meta JSONB,
+  last_sent_at TIMESTAMPTZ,
+  today_sent_count INT NOT NULL DEFAULT 0,
+  today_sent_date DATE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -41,6 +44,9 @@ ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS pdf_name TEXT;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_date TEXT;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_time TEXT;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS merge_meta JSONB;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS last_sent_at TIMESTAMPTZ;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS today_sent_count INT NOT NULL DEFAULT 0;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS today_sent_date DATE;
 
 -- 3. Individual recipient send jobs with pre-computed wall-clock send_at
 CREATE TABLE IF NOT EXISTS public.email_jobs (
@@ -116,7 +122,13 @@ BEGIN
       AND j.send_at <= NOW()
       AND c.status IN ('Scheduled', 'Running')
       AND (c.queued_after IS NULL OR blocker.status IN ('Completed', 'Failed'))
-      AND COALESCE(du.sent_count, 0) < LEAST(p_max_per_sender, c.daily_limit)
+      AND COALESCE(du.sent_count, 0) < p_max_per_sender
+      AND (CASE WHEN c.today_sent_date = v_today THEN c.today_sent_count ELSE 0 END) < c.daily_limit
+      AND (
+        c.delay_minutes = 0
+        OR c.last_sent_at IS NULL
+        OR c.last_sent_at <= NOW() - ((c.delay_minutes * 60 - 20) * INTERVAL '1 second')
+      )
     ORDER BY j.send_at ASC
     LIMIT 500
     FOR UPDATE OF j SKIP LOCKED
@@ -131,8 +143,11 @@ BEGIN
       j.body,
       t.encrypted_refresh_token,
       c.daily_limit AS campaign_limit,
+      c.delay_minutes AS campaign_delay_minutes,
+      (CASE WHEN c.today_sent_date = v_today THEN c.today_sent_count ELSE 0 END) AS campaign_today_used,
       COALESCE(du.sent_count, 0) AS sender_used,
-      ROW_NUMBER() OVER (PARTITION BY j.sender_email ORDER BY j.send_at ASC, j.id ASC) AS sender_rn
+      ROW_NUMBER() OVER (PARTITION BY j.sender_email ORDER BY j.send_at ASC, j.id ASC) AS sender_rn,
+      ROW_NUMBER() OVER (PARTITION BY j.campaign_id ORDER BY j.send_at ASC, j.id ASC) AS campaign_rn
     FROM public.email_jobs j
     JOIN locked l ON l.id = j.id
     JOIN public.campaigns c ON c.id = j.campaign_id
@@ -143,7 +158,9 @@ BEGIN
   capped AS (
     SELECT e.*
       FROM eligible e
-     WHERE e.sender_used + e.sender_rn <= LEAST(p_max_per_sender, e.campaign_limit)
+     WHERE e.sender_used + e.sender_rn <= p_max_per_sender
+       AND e.campaign_today_used + e.campaign_rn <= e.campaign_limit
+       AND (e.campaign_delay_minutes = 0 OR e.campaign_rn = 1)
      ORDER BY e.sender_rn ASC, e.id ASC
      LIMIT p_batch_limit
   ),
@@ -198,6 +215,13 @@ BEGIN
   UPDATE public.campaigns c
      SET sent_count = c.sent_count + CASE WHEN p_success THEN 1 ELSE 0 END,
          failed_count = c.failed_count + CASE WHEN p_success THEN 0 ELSE 1 END,
+         last_sent_at = CASE WHEN p_success THEN NOW() ELSE c.last_sent_at END,
+         today_sent_count = CASE
+           WHEN NOT p_success THEN CASE WHEN c.today_sent_date = v_today THEN c.today_sent_count ELSE 0 END
+           WHEN c.today_sent_date = v_today THEN c.today_sent_count + 1
+           ELSE 1
+         END,
+         today_sent_date = CASE WHEN p_success THEN v_today ELSE COALESCE(c.today_sent_date, v_today) END,
          status = CASE
            WHEN (c.sent_count + c.failed_count + 1) >= c.total_count THEN 'Completed'
            WHEN c.status = 'Paused' THEN 'Paused'

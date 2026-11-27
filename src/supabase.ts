@@ -32,6 +32,17 @@ export class SupabaseClient {
     };
   }
 
+  async select<T>(table: string, query: string): Promise<T[]> {
+    const res = await this.fetchFn(`${this.cfg.supabaseUrl}/rest/v1/${table}?${query}`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Supabase select ${table} failed (${res.status}): ${await res.text()}`);
+    }
+    return (await res.json()) as T[];
+  }
+
   async rpc<T>(fnName: string, args: Record<string, unknown>): Promise<T> {
     const res = await this.fetchFn(`${this.cfg.supabaseUrl}/rest/v1/rpc/${fnName}`, {
       method: 'POST',
