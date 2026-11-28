@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS public.campaigns (
 );
 
 -- Idempotent column additions for existing deployments
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS device_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_campaigns_device_id ON public.campaigns (device_id);
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS pdf_name TEXT;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_date TEXT;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS scheduled_time TEXT;

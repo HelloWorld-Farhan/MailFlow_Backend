@@ -5,6 +5,7 @@ import { buildScheduleSlots } from './scheduler.ts';
 import { SupabaseClient, type ClaimedEmailJob } from './supabase.ts';
 
 interface CampaignPayload {
+  deviceId?: string;
   scheduleName?: string;
   senderEmail: string;
   type: 'Single' | 'Multiple' | 'PDF' | 'Merged';
@@ -335,6 +336,7 @@ export function createHandler(fetchFn?: typeof fetch) {
 
           const db = new SupabaseClient(cfg, safeFetch);
           const campaign = await db.insertOne<{ id: string }>('campaigns', {
+            device_id: payload.deviceId?.trim() || null,
             schedule_name: payload.scheduleName?.trim() || null,
             sender_email: sender,
             type: payload.type,
