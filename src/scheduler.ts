@@ -41,7 +41,7 @@ export function buildScheduleSlots(input: ScheduleSlotInput): ScheduledRecipient
   }
 
   const dailyLimit = Math.max(1, Math.min(50, Math.floor(input.dailyLimit)));
-  const delayMinutes = Math.max(0, Math.min(5, Math.floor(input.delayMinutes)));
+  const delayMinutes = Math.max(0, Math.min(120, Math.floor(input.delayMinutes)));
   const offsetMinutes = input.timezoneOffsetMinutes ?? 0;
 
   let dayStartMs = input.forceWeekend ? startMs : advancePastWeekend(startMs, offsetMinutes);

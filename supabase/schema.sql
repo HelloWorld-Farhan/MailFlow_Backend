@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS public.campaigns (
   subject TEXT NOT NULL,
   body TEXT NOT NULL,
   daily_limit INT NOT NULL DEFAULT 50 CHECK (daily_limit >= 1 AND daily_limit <= 50),
-  delay_minutes INT NOT NULL DEFAULT 2 CHECK (delay_minutes >= 0 AND delay_minutes <= 5),
+  delay_minutes INT NOT NULL DEFAULT 2 CHECK (delay_minutes >= 0 AND delay_minutes <= 120),
   total_count INT NOT NULL CHECK (total_count >= 1),
   sent_count INT NOT NULL DEFAULT 0,
   failed_count INT NOT NULL DEFAULT 0,
@@ -47,6 +47,8 @@ ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS merge_meta JSONB;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS last_sent_at TIMESTAMPTZ;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS today_sent_count INT NOT NULL DEFAULT 0;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS today_sent_date DATE;
+ALTER TABLE public.campaigns DROP CONSTRAINT IF EXISTS campaigns_delay_minutes_check;
+ALTER TABLE public.campaigns ADD CONSTRAINT campaigns_delay_minutes_check CHECK (delay_minutes >= 0 AND delay_minutes <= 120);
 
 -- 3. Individual recipient send jobs with pre-computed wall-clock send_at
 CREATE TABLE IF NOT EXISTS public.email_jobs (
@@ -272,7 +274,15 @@ BEGIN
 END;
 $$;
 
--- 7. Row Level Security (tokens hidden from anon/authenticated clients)
+-- 7. Row Level Security & Role Grants (tokens hidden from anon/authenticated clients)
+GRANT USAGE ON SCHEMA public TO service_role, anon, authenticated;
+GRANT ALL ON public.sender_tokens, public.campaigns, public.email_jobs, public.daily_usage TO service_role;
+REVOKE ALL ON public.sender_tokens FROM anon, authenticated;
+GRANT SELECT ON public.campaigns, public.email_jobs, public.daily_usage TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_due_email_jobs(INT, INT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.record_email_job_result(UUID, UUID, TEXT, BOOLEAN, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.resume_campaign_jobs(UUID, UUID[], TIMESTAMPTZ[], BOOLEAN) TO service_role;
+
 ALTER TABLE public.sender_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.campaigns ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.email_jobs ENABLE ROW LEVEL SECURITY;

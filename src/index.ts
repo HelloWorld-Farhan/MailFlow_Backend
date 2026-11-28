@@ -44,6 +44,79 @@ function isAuthorized(request: Request, cfg: AppConfig): boolean {
   return timingSafeEqual(auth.slice(7).trim(), cfg.apiAuthSecret);
 }
 
+/**
+ * Moves any remaining today `pending` jobs and campaign `scheduled_date` for senders
+ * who reached `maxDailyPerSender` (50) to the next valid day (skipping weekends unless forced).
+ */
+async function rolloverExhaustedSenders(
+  db: SupabaseClient,
+  maxDailyPerSender: number,
+): Promise<void> {
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const endOfTodayIso = `${todayIso}T23:59:59.999Z`;
+  const todayDmy = `${String(now.getUTCDate()).padStart(2, '0')}/${String(now.getUTCMonth() + 1).padStart(2, '0')}/${now.getUTCFullYear()}`;
+
+  const exhausted = await db.select<{ sender_email: string }>(
+    'daily_usage',
+    `usage_date=eq.${todayIso}&sent_count=gte.${maxDailyPerSender}&select=sender_email`,
+  );
+  if (exhausted.length === 0) return;
+
+  for (const row of exhausted) {
+    const sender = row.sender_email;
+    const campaigns = await db.select<{
+      id: string;
+      scheduled_date: string | null;
+      force_weekend: boolean;
+    }>(
+      'campaigns',
+      `sender_email=eq.${encodeURIComponent(sender)}&status=in.(Scheduled,Running)&select=id,scheduled_date,force_weekend`,
+    );
+    if (campaigns.length === 0) continue;
+
+    const campaignMap = new Map(campaigns.map((c) => [c.id, c]));
+    const pendingToday = await db.select<{
+      id: string;
+      campaign_id: string;
+      send_at: string;
+    }>(
+      'email_jobs',
+      `sender_email=eq.${encodeURIComponent(sender)}&status=eq.pending&send_at=lte.${encodeURIComponent(endOfTodayIso)}&select=id,campaign_id,send_at`,
+    );
+
+    const rolledCampaigns = new Set<string>();
+    for (const job of pendingToday) {
+      const camp = campaignMap.get(job.campaign_id);
+      if (!camp) continue;
+      let nextMs = Date.parse(job.send_at) + 24 * 60 * 60_000;
+      if (!camp.force_weekend) {
+        while (new Date(nextMs).getUTCDay() === 0 || new Date(nextMs).getUTCDay() === 6) {
+          nextMs += 24 * 60 * 60_000;
+        }
+      }
+      await db.patch('email_jobs', `id=eq.${job.id}`, {
+        send_at: new Date(nextMs).toISOString(),
+      });
+      rolledCampaigns.add(job.campaign_id);
+    }
+
+    for (const cid of rolledCampaigns) {
+      const camp = campaignMap.get(cid);
+      if (camp && camp.scheduled_date === todayDmy) {
+        let nextDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+        if (!camp.force_weekend) {
+          while (nextDay.getUTCDay() === 0 || nextDay.getUTCDay() === 6) {
+            nextDay = new Date(nextDay.getTime() + 24 * 60 * 60_000);
+          }
+        }
+        const nextDmy = `${String(nextDay.getUTCDate()).padStart(2, '0')}/${String(nextDay.getUTCMonth() + 1).padStart(2, '0')}/${nextDay.getUTCFullYear()}`;
+        await db.patch('campaigns', `id=eq.${cid}`, { scheduled_date: nextDmy });
+      }
+    }
+  }
+}
+
 /** Processes due email jobs in parallel grouped by sender_email. */
 export async function dispatchDueEmails(
   cfg: AppConfig,
@@ -57,6 +130,7 @@ export async function dispatchDueEmails(
   });
 
   if (!jobs || jobs.length === 0) {
+    await rolloverExhaustedSenders(db, cfg.maxDailyPerSender).catch(() => {});
     return { claimed: 0, sent: 0, failed: 0 };
   }
 
@@ -128,13 +202,61 @@ export async function dispatchDueEmails(
     }),
   );
 
+  await rolloverExhaustedSenders(db, cfg.maxDailyPerSender).catch(() => {});
   return { claimed: jobs.length, sent, failed };
+}
+
+/**
+ * Computes the next wall-clock occurrence of `scheduledTime` ("hh:mm AM/PM" or "HH:mm")
+ * at or after `now` in the user's timezone offset. If today's slot has already passed,
+ * advances to tomorrow at that exact time.
+ */
+export function computeNextResumeSlot(
+  scheduledTime: string | null | undefined,
+  tzOffsetMinutes: number,
+  now: Date = new Date(),
+): { startAtIso: string; scheduledDateDmy: string } {
+  const offsetMs = tzOffsetMinutes * 60_000;
+  const localNow = new Date(now.getTime() + offsetMs);
+  let hour = localNow.getUTCHours();
+  let minute = localNow.getUTCMinutes();
+
+  const match = (scheduledTime ?? '').trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+  if (match) {
+    hour = parseInt(match[1], 10);
+    minute = parseInt(match[2], 10);
+    const ampm = match[3]?.toUpperCase();
+    if (ampm === 'PM' && hour < 12) hour += 12;
+    if (ampm === 'AM' && hour === 12) hour = 0;
+  }
+
+  let candidateLocalMs = Date.UTC(
+    localNow.getUTCFullYear(),
+    localNow.getUTCMonth(),
+    localNow.getUTCDate(),
+    hour,
+    minute,
+    0,
+    0,
+  );
+  if (candidateLocalMs <= localNow.getTime()) {
+    candidateLocalMs += 86_400_000;
+  }
+
+  const candidateLocal = new Date(candidateLocalMs);
+  const dd = String(candidateLocal.getUTCDate()).padStart(2, '0');
+  const mm = String(candidateLocal.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = candidateLocal.getUTCFullYear();
+  return {
+    startAtIso: new Date(candidateLocalMs - offsetMs).toISOString(),
+    scheduledDateDmy: `${dd}/${mm}/${yyyy}`,
+  };
 }
 
 export function createHandler(fetchFn?: typeof fetch) {
   const safeFetch = wrapFetch(fetchFn);
   return {
-    async fetch(request: Request, env: Env): Promise<Response> {
+    async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
       const url = new URL(request.url);
       let cfg: AppConfig;
       try {
@@ -201,7 +323,7 @@ export function createHandler(fetchFn?: typeof fetch) {
           }
 
           const dailyLimit = Math.max(1, Math.min(cfg.maxDailyPerSender, payload.dailyLimit ?? 40));
-          const delayMinutes = Math.max(0, Math.min(5, payload.delayMinutes ?? 2));
+          const delayMinutes = Math.max(0, Math.min(120, payload.delayMinutes ?? 2));
           const slots = buildScheduleSlots({
             recipients: uniqueRecipients,
             startAtIso: payload.startAtIso,
@@ -242,6 +364,16 @@ export function createHandler(fetchFn?: typeof fetch) {
             })),
           );
 
+          // If the first job is already due, dispatch immediately instead of waiting up to 60s for cron.
+          if (Date.parse(slots[0].sendAtIso) <= Date.now() + 5_000) {
+            const immediateDispatch = dispatchDueEmails(cfg, safeFetch).catch(() => {});
+            if (ctx) {
+              ctx.waitUntil(immediateDispatch);
+            } else {
+              await immediateDispatch;
+            }
+          }
+
           return jsonResponse(
             {
               ok: true,
@@ -277,15 +409,21 @@ export function createHandler(fetchFn?: typeof fetch) {
           };
           const db = new SupabaseClient(cfg, safeFetch);
           const [campaign] = await db.select<{
+            scheduled_time: string | null;
             daily_limit: number;
             delay_minutes: number;
             force_weekend: boolean;
-          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=daily_limit,delay_minutes,force_weekend`);
+          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=scheduled_time,daily_limit,delay_minutes,force_weekend`);
           if (!campaign) {
             return jsonResponse({ error: 'Campaign not found' }, 404);
           }
 
           const forceWeekend = body.forceWeekend ?? campaign.force_weekend;
+          const tzOffsetMinutes = body.timezoneOffsetMinutes ?? 0;
+          const { startAtIso, scheduledDateDmy } = computeNextResumeSlot(
+            campaign.scheduled_time,
+            tzOffsetMinutes,
+          );
           const pausedJobs = await db.select<{ id: string; recipient_email: string }>(
             'email_jobs',
             `campaign_id=eq.${encodeURIComponent(id)}&status=eq.paused&select=id,recipient_email&order=send_at.asc`,
@@ -294,21 +432,31 @@ export function createHandler(fetchFn?: typeof fetch) {
           const slots = pausedJobs.length > 0
             ? buildScheduleSlots({
                 recipients: pausedJobs.map((j) => j.recipient_email),
-                startAtIso: new Date().toISOString(),
+                startAtIso,
                 dailyLimit: campaign.daily_limit,
                 delayMinutes: campaign.delay_minutes,
                 forceWeekend,
-                timezoneOffsetMinutes: body.timezoneOffsetMinutes ?? 0,
+                timezoneOffsetMinutes: tzOffsetMinutes,
               })
             : [];
 
+          await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
+            scheduled_date: scheduledDateDmy,
+            updated_at: new Date().toISOString(),
+          });
           await db.rpc('resume_campaign_jobs', {
             p_campaign_id: id,
             p_job_ids: pausedJobs.map((j) => j.id),
             p_send_ats: slots.map((s) => s.sendAtIso),
             p_force_weekend: forceWeekend,
           });
-          return jsonResponse({ ok: true, id, status: 'Scheduled', resumedJobs: pausedJobs.length });
+          return jsonResponse({
+            ok: true,
+            id,
+            status: 'Scheduled',
+            scheduledDate: scheduledDateDmy,
+            resumedJobs: pausedJobs.length,
+          });
         }
 
         const deleteMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);

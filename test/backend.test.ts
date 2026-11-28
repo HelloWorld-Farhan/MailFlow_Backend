@@ -4,7 +4,7 @@ import { loadConfig, type Env } from '../src/config.ts';
 import { decryptToken, encryptToken, timingSafeEqual } from '../src/crypto.ts';
 import { buildRawGmailMessage } from '../src/gmail.ts';
 import { buildScheduleSlots } from '../src/scheduler.ts';
-import { createHandler, dispatchDueEmails } from '../src/index.ts';
+import { computeNextResumeSlot, createHandler, dispatchDueEmails } from '../src/index.ts';
 
 function makeEnv(overrides: Partial<Env> = {}): Env {
   const rawKey = new Uint8Array(32).fill(7);
@@ -198,9 +198,12 @@ test('POST /campaigns/:id/resume recomputes future slots respecting delay and da
     const url = String(input);
     if (url.includes('/rest/v1/campaigns?') && (init?.method ?? 'GET') === 'GET') {
       return new Response(
-        JSON.stringify([{ daily_limit: 30, delay_minutes: 3, force_weekend: true }]),
+        JSON.stringify([{ scheduled_time: '01:00 PM', daily_limit: 30, delay_minutes: 3, force_weekend: true }]),
         { status: 200 },
       );
+    }
+    if (url.includes('/rest/v1/campaigns?') && init?.method === 'PATCH') {
+      return new Response(null, { status: 204 });
     }
     if (url.includes('/rest/v1/email_jobs?') && (init?.method ?? 'GET') === 'GET') {
       return new Response(
@@ -243,4 +246,33 @@ test('POST /campaigns/:id/resume recomputes future slots respecting delay and da
   assert.deepEqual(rpcCalls[0].p_job_ids, ['j1', 'j2']);
   const diffMin = (Date.parse(rpcCalls[0].p_send_ats[1]) - Date.parse(rpcCalls[0].p_send_ats[0])) / 60_000;
   assert.equal(Math.round(diffMin), 3);
+});
+
+test('computeNextResumeSlot keeps same-day time if upcoming and rolls to next day if passed', () => {
+  // Resumed 14 Mar 2026 at 20:00 UTC (offset 0) for a 01:00 PM schedule -> 15 Mar 2026 13:00 UTC
+  const after = computeNextResumeSlot('01:00 PM', 0, new Date('2026-03-14T20:00:00.000Z'));
+  assert.equal(after.scheduledDateDmy, '15/03/2026');
+  assert.equal(after.startAtIso, '2026-03-15T13:00:00.000Z');
+
+  // Resumed 14 Mar 2026 at 10:00 UTC (offset 0) for a 01:00 PM schedule -> 14 Mar 2026 13:00 UTC
+  const before = computeNextResumeSlot('01:00 PM', 0, new Date('2026-03-14T10:00:00.000Z'));
+  assert.equal(before.scheduledDateDmy, '14/03/2026');
+  assert.equal(before.startAtIso, '2026-03-14T13:00:00.000Z');
+});
+
+test('buildScheduleSlots preserves 6m, 8m, and custom 15m delay intervals exactly', () => {
+  for (const gap of [6, 8, 15]) {
+    const slots = buildScheduleSlots({
+      recipients: ['a@example.com', 'b@example.com', 'c@example.com'],
+      startAtIso: '2026-03-16T09:00:00.000Z',
+      dailyLimit: 40,
+      delayMinutes: gap,
+      forceWeekend: true,
+    });
+    assert.equal(slots.length, 3);
+    const diff1 = (Date.parse(slots[1].sendAtIso) - Date.parse(slots[0].sendAtIso)) / 60_000;
+    const diff2 = (Date.parse(slots[2].sendAtIso) - Date.parse(slots[1].sendAtIso)) / 60_000;
+    assert.equal(diff1, gap);
+    assert.equal(diff2, gap);
+  }
 });
