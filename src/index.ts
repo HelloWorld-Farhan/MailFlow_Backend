@@ -335,7 +335,10 @@ export function createHandler(fetchFn?: typeof fetch) {
           });
 
           const db = new SupabaseClient(cfg, safeFetch);
-          const campaign = await db.insertOne<{ id: string }>('campaigns', {
+          const mergedMeta = payload.deviceId?.trim()
+            ? { ...(payload.mergeMeta ?? {}), deviceId: payload.deviceId.trim() }
+            : (payload.mergeMeta ?? null);
+          const campaignRow: Record<string, unknown> = {
             device_id: payload.deviceId?.trim() || null,
             schedule_name: payload.scheduleName?.trim() || null,
             sender_email: sender,
@@ -350,8 +353,17 @@ export function createHandler(fetchFn?: typeof fetch) {
             pdf_name: payload.pdfName ?? null,
             scheduled_date: payload.scheduledDate ?? null,
             scheduled_time: payload.scheduledTime ?? null,
-            merge_meta: payload.mergeMeta ?? null,
-          });
+            merge_meta: mergedMeta,
+          };
+          let campaign: { id: string };
+          try {
+            campaign = await db.insertOne<{ id: string }>('campaigns', campaignRow);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes('device_id')) throw err;
+            delete campaignRow.device_id;
+            campaign = await db.insertOne<{ id: string }>('campaigns', campaignRow);
+          }
 
           await db.insertMany(
             'email_jobs',
