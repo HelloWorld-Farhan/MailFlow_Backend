@@ -335,9 +335,11 @@ export function createHandler(fetchFn?: typeof fetch) {
           });
 
           const db = new SupabaseClient(cfg, safeFetch);
-          const mergedMeta = payload.deviceId?.trim()
-            ? { ...(payload.mergeMeta ?? {}), deviceId: payload.deviceId.trim() }
-            : (payload.mergeMeta ?? null);
+          const mergedMeta: Record<string, unknown> = {
+            ...(payload.mergeMeta ?? {}),
+            ...(payload.deviceId?.trim() ? { deviceId: payload.deviceId.trim() } : {}),
+            ...(delayMinutes > 5 ? { delayMinutes } : {}),
+          };
           const campaignRow: Record<string, unknown> = {
             device_id: payload.deviceId?.trim() || null,
             schedule_name: payload.scheduleName?.trim() || null,
@@ -353,16 +355,31 @@ export function createHandler(fetchFn?: typeof fetch) {
             pdf_name: payload.pdfName ?? null,
             scheduled_date: payload.scheduledDate ?? null,
             scheduled_time: payload.scheduledTime ?? null,
-            merge_meta: mergedMeta,
+            merge_meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : null,
           };
-          let campaign: { id: string };
-          try {
-            campaign = await db.insertOne<{ id: string }>('campaigns', campaignRow);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!msg.includes('device_id')) throw err;
-            delete campaignRow.device_id;
-            campaign = await db.insertOne<{ id: string }>('campaigns', campaignRow);
+          let campaign: { id: string } | null = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              campaign = await db.insertOne<{ id: string }>('campaigns', campaignRow);
+              break;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (msg.includes('device_id') && 'device_id' in campaignRow) {
+                delete campaignRow.device_id;
+                continue;
+              }
+              if (
+                (msg.includes('campaigns_delay_minutes_check') || msg.includes('23514')) &&
+                (campaignRow.delay_minutes as number) > 5
+              ) {
+                campaignRow.delay_minutes = 5;
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (!campaign) {
+            throw new Error('Failed to insert campaign');
           }
 
           await db.insertMany(
@@ -427,12 +444,17 @@ export function createHandler(fetchFn?: typeof fetch) {
             daily_limit: number;
             delay_minutes: number;
             force_weekend: boolean;
-          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=scheduled_time,daily_limit,delay_minutes,force_weekend`);
+            merge_meta: Record<string, unknown> | null;
+          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=scheduled_time,daily_limit,delay_minutes,force_weekend,merge_meta`);
           if (!campaign) {
             return jsonResponse({ error: 'Campaign not found' }, 404);
           }
 
           const forceWeekend = body.forceWeekend ?? campaign.force_weekend;
+          const effectiveDelay =
+            typeof campaign.merge_meta?.delayMinutes === 'number'
+              ? campaign.merge_meta.delayMinutes
+              : campaign.delay_minutes;
           const tzOffsetMinutes = body.timezoneOffsetMinutes ?? 0;
           const { startAtIso, scheduledDateDmy } = computeNextResumeSlot(
             campaign.scheduled_time,
@@ -448,7 +470,7 @@ export function createHandler(fetchFn?: typeof fetch) {
                 recipients: pausedJobs.map((j) => j.recipient_email),
                 startAtIso,
                 dailyLimit: campaign.daily_limit,
-                delayMinutes: campaign.delay_minutes,
+                delayMinutes: effectiveDelay,
                 forceWeekend,
                 timezoneOffsetMinutes: tzOffsetMinutes,
               })
