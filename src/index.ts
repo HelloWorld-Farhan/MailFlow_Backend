@@ -3,6 +3,7 @@ import { decryptToken, encryptToken, timingSafeEqual } from './crypto.ts';
 import { exchangeAuthCode, refreshAccessToken, sendViaGmail } from './gmail.ts';
 import { buildScheduleSlots } from './scheduler.ts';
 import { SupabaseClient, type ClaimedEmailJob } from './supabase.ts';
+import { buildFeedbackInfoHtml, buildFeedbackThanksHtml } from './templates/feedback_templates.ts';
 
 interface CampaignPayload {
   deviceId?: string;
@@ -506,6 +507,62 @@ export function createHandler(fetchFn?: typeof fetch) {
         if (request.method === 'POST' && url.pathname === '/tick') {
           const stats = await dispatchDueEmails(cfg, safeFetch);
           return jsonResponse({ ok: true, ...stats });
+        }
+
+        if (request.method === 'POST' && url.pathname === '/feedback') {
+          if (!cfg.feedbackAppsScriptUrl) {
+            return jsonResponse({ error: 'Feedback service is not configured (FEEDBACK_APPS_SCRIPT_URL missing).' }, 503);
+          }
+          const body = await request.json() as {
+            userName?: string;
+            userEmail?: string;
+            category?: string;
+            rating?: number;
+            message?: string;
+            appVersion?: string;
+            deviceInfo?: string;
+          };
+          const userName = (body.userName ?? '').trim();
+          const userEmail = (body.userEmail ?? '').trim().toLowerCase();
+          const category = (body.category ?? 'General').trim() || 'General';
+          const message = (body.message ?? '').trim();
+          const rating = typeof body.rating === 'number' ? body.rating : 5;
+          if (!userName || !EMAIL_RE.test(userEmail) || !message) {
+            return jsonResponse({ error: 'Please provide your name, a valid email address, and feedback message.' }, 400);
+          }
+
+          const payload = {
+            userName,
+            userEmail,
+            category,
+            rating,
+            message,
+            appVersion: body.appVersion ?? '4.0.0',
+            deviceInfo: body.deviceInfo ?? 'Mobile',
+            submittedAt: new Date().toISOString(),
+          };
+
+          const adminHtml = buildFeedbackInfoHtml(payload);
+          const thanksHtml = buildFeedbackThanksHtml(payload);
+          const scriptRes = await safeFetch(cfg.feedbackAppsScriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'follow',
+            body: JSON.stringify({
+              toAdmin: cfg.feedbackAdminEmails,
+              adminSubject: `[MailFlow Feedback] ${category} from ${userName}`,
+              adminHtml,
+              toUser: userEmail,
+              userSubject: 'Thank you for your MailFlow feedback!',
+              userHtml: thanksHtml,
+              feedback: payload,
+            }),
+          });
+          if (!scriptRes.ok) {
+            const detail = await scriptRes.text().catch(() => '');
+            return jsonResponse({ error: `Feedback relay failed (${scriptRes.status}): ${detail}` }, 502);
+          }
+          return jsonResponse({ ok: true, deliveredToAdmin: cfg.feedbackAdminEmails, thankedUser: userEmail });
         }
 
         return jsonResponse({ error: 'Not found' }, 404);

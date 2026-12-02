@@ -10,6 +10,8 @@ export interface Env {
   TOKEN_ENCRYPTION_KEY: string;
   API_AUTH_SECRET: string;
   MAX_DAILY_PER_SENDER?: string;
+  FEEDBACK_APPS_SCRIPT_URL?: string;
+  FEEDBACK_ADMIN_EMAILS?: string;
 }
 
 export interface AppConfig {
@@ -23,6 +25,8 @@ export interface AppConfig {
   tokenEncryptionKey: string;
   apiAuthSecret: string;
   maxDailyPerSender: number;
+  feedbackAppsScriptUrl?: string;
+  feedbackAdminEmails: string[];
 }
 
 const REQUIRED_URL_KEYS: Array<keyof Env> = [
@@ -88,5 +92,12 @@ export function loadConfig(env: Env): AppConfig {
     tokenEncryptionKey: env.TOKEN_ENCRYPTION_KEY.trim(),
     apiAuthSecret: env.API_AUTH_SECRET.trim(),
     maxDailyPerSender: parsePositiveInt(env.MAX_DAILY_PER_SENDER, 50, 50),
+    feedbackAppsScriptUrl: env.FEEDBACK_APPS_SCRIPT_URL?.trim()
+      ? normalizeUrl(env.FEEDBACK_APPS_SCRIPT_URL.trim(), 'FEEDBACK_APPS_SCRIPT_URL')
+      : undefined,
+    feedbackAdminEmails: (env.FEEDBACK_ADMIN_EMAILS?.trim() || 'mailflow.support@gmail.com,farhankhalid17968@gmail.com')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }

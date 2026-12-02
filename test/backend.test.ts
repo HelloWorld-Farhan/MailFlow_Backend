@@ -260,6 +260,8 @@ test('computeNextResumeSlot keeps same-day time if upcoming and rolls to next da
   assert.equal(before.startAtIso, '2026-03-14T13:00:00.000Z');
 });
 
+import { buildFeedbackInfoHtml, buildFeedbackThanksHtml } from '../src/templates/feedback_templates.ts';
+
 test('buildScheduleSlots preserves 6m, 8m, and custom 15m delay intervals exactly', () => {
   for (const gap of [6, 8, 15]) {
     const slots = buildScheduleSlots({
@@ -275,4 +277,55 @@ test('buildScheduleSlots preserves 6m, 8m, and custom 15m delay intervals exactl
     assert.equal(diff1, gap);
     assert.equal(diff2, gap);
   }
+});
+
+test('POST /feedback renders professional thanks-only email and admin info email via env.FEEDBACK_APPS_SCRIPT_URL', async () => {
+  const payload = {
+    userName: 'Aarav',
+    userEmail: 'aarav@example.com',
+    category: 'New Feature',
+    rating: 5,
+    message: 'Add dark mode charts <script>alert(1)</script>',
+    appVersion: '4.0.0',
+  };
+  const thanks = buildFeedbackThanksHtml(payload);
+  assert.ok(thanks.includes('Thank you for your feedback, Aarav!'));
+  assert.ok(!thanks.includes('Add dark mode charts'));
+  assert.ok(!thanks.includes('Category:'));
+
+  const info = buildFeedbackInfoHtml(payload);
+  assert.ok(info.includes('Aarav'));
+  assert.ok(info.includes('aarav@example.com'));
+  assert.ok(info.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  let forwardedBody: Record<string, unknown> | null = null;
+  const handler = createHandler(async (_input, init) => {
+    forwardedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+  const env = {
+    SUPABASE_URL: 'https://example.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-key',
+    GOOGLE_CLIENT_ID: 'cid',
+    GOOGLE_CLIENT_SECRET: 'csec',
+    GOOGLE_TOKEN_URL: 'https://oauth2.googleapis.com/token',
+    GOOGLE_USERINFO_URL: 'https://www.googleapis.com/oauth2/v3/userinfo',
+    GMAIL_API_BASE_URL: 'https://gmail.googleapis.com/gmail/v1',
+    TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    API_AUTH_SECRET: 'secret-token',
+    FEEDBACK_APPS_SCRIPT_URL: 'https://script.google.com/macros/s/test/exec',
+  };
+  const req = new Request('https://worker.local/feedback', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const res = await handler.fetch(req, env, {} as ExecutionContext);
+  assert.equal(res.status, 200);
+  assert.ok(forwardedBody !== null);
+  assert.deepEqual((forwardedBody as Record<string, unknown>).toAdmin, [
+    'mailflow.support@gmail.com',
+    'farhankhalid17968@gmail.com',
+  ]);
+  assert.equal((forwardedBody as Record<string, unknown>).toUser, 'aarav@example.com');
 });
