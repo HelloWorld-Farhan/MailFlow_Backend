@@ -95,9 +95,15 @@ export function loadConfig(env: Env): AppConfig {
     feedbackAppsScriptUrl: env.FEEDBACK_APPS_SCRIPT_URL?.trim()
       ? normalizeUrl(env.FEEDBACK_APPS_SCRIPT_URL.trim(), 'FEEDBACK_APPS_SCRIPT_URL')
       : undefined,
-    feedbackAdminEmails: (env.FEEDBACK_ADMIN_EMAILS?.trim() || 'mailflow.support@gmail.com,farhankhalid17968@gmail.com')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    feedbackAdminEmails: Array.from(
+      new Set([
+        'mailflow.support@gmail.com',
+        'farhankhalid17968@gmail.com',
+        ...(env.FEEDBACK_ADMIN_EMAILS?.trim() ?? '')
+          .split(/[,;\s]+/)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      ]),
+    ),
   };
 }
