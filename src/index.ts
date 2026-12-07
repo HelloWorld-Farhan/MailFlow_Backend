@@ -326,12 +326,13 @@ export function createHandler(fetchFn?: typeof fetch) {
 
           const dailyLimit = Math.max(1, Math.min(cfg.maxDailyPerSender, payload.dailyLimit ?? 40));
           const delayMinutes = Math.max(0, Math.min(120, payload.delayMinutes ?? 2));
+          const forceWeekend = payload.type === 'Single' ? (payload.forceWeekend ?? false) : false;
           const slots = buildScheduleSlots({
             recipients: uniqueRecipients,
             startAtIso: payload.startAtIso,
             dailyLimit,
             delayMinutes,
-            forceWeekend: payload.forceWeekend ?? false,
+            forceWeekend,
             timezoneOffsetMinutes: payload.timezoneOffsetMinutes ?? 0,
           });
 
@@ -351,7 +352,7 @@ export function createHandler(fetchFn?: typeof fetch) {
             daily_limit: dailyLimit,
             delay_minutes: delayMinutes,
             total_count: uniqueRecipients.length,
-            force_weekend: payload.forceWeekend ?? false,
+            force_weekend: forceWeekend,
             queued_after: payload.queuedAfter ?? null,
             pdf_name: payload.pdfName ?? null,
             scheduled_date: payload.scheduledDate ?? null,
@@ -441,17 +442,18 @@ export function createHandler(fetchFn?: typeof fetch) {
           };
           const db = new SupabaseClient(cfg, safeFetch);
           const [campaign] = await db.select<{
+            type: string;
             scheduled_time: string | null;
             daily_limit: number;
             delay_minutes: number;
             force_weekend: boolean;
             merge_meta: Record<string, unknown> | null;
-          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=scheduled_time,daily_limit,delay_minutes,force_weekend,merge_meta`);
+          }>('campaigns', `id=eq.${encodeURIComponent(id)}&select=type,scheduled_time,daily_limit,delay_minutes,force_weekend,merge_meta`);
           if (!campaign) {
             return jsonResponse({ error: 'Campaign not found' }, 404);
           }
 
-          const forceWeekend = body.forceWeekend ?? campaign.force_weekend;
+          const forceWeekend = campaign.type === 'Single' ? (body.forceWeekend ?? campaign.force_weekend) : false;
           const effectiveDelay =
             typeof campaign.merge_meta?.delayMinutes === 'number'
               ? campaign.merge_meta.delayMinutes
@@ -477,8 +479,15 @@ export function createHandler(fetchFn?: typeof fetch) {
               })
             : [];
 
+          let effectiveScheduledDateDmy = scheduledDateDmy;
+          if (!forceWeekend && slots.length > 0) {
+            const firstLocal = new Date(Date.parse(slots[0].sendAtIso) + tzOffsetMinutes * 60_000);
+            effectiveScheduledDateDmy = `${String(firstLocal.getUTCDate()).padStart(2, '0')}/${String(firstLocal.getUTCMonth() + 1).padStart(2, '0')}/${firstLocal.getUTCFullYear()}`;
+          }
+
           await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, {
-            scheduled_date: scheduledDateDmy,
+            scheduled_date: effectiveScheduledDateDmy,
+            force_weekend: forceWeekend,
             updated_at: new Date().toISOString(),
           });
           await db.rpc('resume_campaign_jobs', {
@@ -491,7 +500,7 @@ export function createHandler(fetchFn?: typeof fetch) {
             ok: true,
             id,
             status: 'Scheduled',
-            scheduledDate: scheduledDateDmy,
+            scheduledDate: effectiveScheduledDateDmy,
             resumedJobs: pausedJobs.length,
           });
         }
