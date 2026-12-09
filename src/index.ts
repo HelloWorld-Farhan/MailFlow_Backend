@@ -505,6 +505,38 @@ export function createHandler(fetchFn?: typeof fetch) {
           });
         }
 
+        const patchMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);
+        if (request.method === 'PATCH' && patchMatch) {
+          const id = patchMatch[1];
+          const body = (await request.json()) as {
+            scheduleName?: string;
+            subject?: string;
+            body?: string;
+            scheduledDate?: string;
+            scheduledTime?: string;
+            dailyLimit?: number;
+            delayMinutes?: number;
+            forceWeekend?: boolean;
+            mergeMeta?: Record<string, unknown>;
+          };
+          const patchRow: Record<string, unknown> = {
+            updated_at: new Date().toISOString(),
+          };
+          if (body.scheduleName !== undefined) patchRow.schedule_name = body.scheduleName;
+          if (body.subject !== undefined) patchRow.subject = body.subject;
+          if (body.body !== undefined) patchRow.body = body.body;
+          if (body.scheduledDate !== undefined) patchRow.scheduled_date = body.scheduledDate;
+          if (body.scheduledTime !== undefined) patchRow.scheduled_time = body.scheduledTime;
+          if (body.dailyLimit !== undefined) patchRow.daily_limit = Math.min(50, Math.max(1, body.dailyLimit));
+          if (body.delayMinutes !== undefined) patchRow.delay_minutes = body.delayMinutes;
+          if (body.forceWeekend !== undefined) patchRow.force_weekend = body.forceWeekend;
+          if (body.mergeMeta !== undefined) patchRow.merge_meta = body.mergeMeta;
+
+          const db = new SupabaseClient(cfg, safeFetch);
+          await db.patch('campaigns', `id=eq.${encodeURIComponent(id)}`, patchRow);
+          return jsonResponse({ ok: true, id, updated: true });
+        }
+
         const deleteMatch = url.pathname.match(/^\/campaigns\/([^/]+)$/);
         if (request.method === 'DELETE' && deleteMatch) {
           const id = deleteMatch[1];
