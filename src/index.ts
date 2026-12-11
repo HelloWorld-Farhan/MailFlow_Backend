@@ -324,7 +324,11 @@ export function createHandler(fetchFn?: typeof fetch) {
             return jsonResponse({ error: 'subject and body are required' }, 400);
           }
 
-          const dailyLimit = Math.max(1, Math.min(cfg.maxDailyPerSender, payload.dailyLimit ?? 40));
+          if ((payload.type === 'Single' || payload.type === 'Multiple') && uniqueRecipients.length > cfg.maxDailyPerSender) {
+            return jsonResponse({ error: `Max ${cfg.maxDailyPerSender} emails per day allowed.` }, 400);
+          }
+
+          const dailyLimit = Math.max(1, Math.min(50, Math.min(cfg.maxDailyPerSender, payload.dailyLimit ?? 40)));
           const delayMinutes = Math.max(0, Math.min(120, payload.delayMinutes ?? 2));
           const forceWeekend = payload.type === 'Single' ? (payload.forceWeekend ?? false) : false;
           const slots = buildScheduleSlots({
@@ -496,6 +500,14 @@ export function createHandler(fetchFn?: typeof fetch) {
             p_send_ats: slots.map((s) => s.sendAtIso),
             p_force_weekend: forceWeekend,
           });
+          if (slots.length > 0 && Date.parse(slots[0].sendAtIso) <= Date.now() + 60_000) {
+            const immediateDispatch = dispatchDueEmails(cfg, safeFetch).catch(() => {});
+            if (ctx) {
+              ctx.waitUntil(immediateDispatch);
+            } else {
+              await immediateDispatch;
+            }
+          }
           return jsonResponse({
             ok: true,
             id,
@@ -541,6 +553,7 @@ export function createHandler(fetchFn?: typeof fetch) {
         if (request.method === 'DELETE' && deleteMatch) {
           const id = deleteMatch[1];
           const db = new SupabaseClient(cfg, safeFetch);
+          await db.remove('email_jobs', `campaign_id=eq.${encodeURIComponent(id)}`);
           await db.remove('campaigns', `id=eq.${encodeURIComponent(id)}`);
           return jsonResponse({ ok: true, id, deleted: true });
         }
